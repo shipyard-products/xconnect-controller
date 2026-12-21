@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -151,6 +152,21 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("graceful shutdown timed out", "err", err)
 	}
+	agentRegistry.Close()
+}
+
+const (
+	defaultDBMaxOpenConns    = 8
+	defaultDBMaxIdleConns    = 2
+	defaultDBConnMaxIdleTime = 2 * time.Minute
+	defaultDBConnMaxLifetime = 15 * time.Minute
+)
+
+func configurePostgresPool(sqlDB *sql.DB) {
+	sqlDB.SetMaxOpenConns(defaultDBMaxOpenConns)
+	sqlDB.SetMaxIdleConns(defaultDBMaxIdleConns)
+	sqlDB.SetConnMaxIdleTime(defaultDBConnMaxIdleTime)
+	sqlDB.SetConnMaxLifetime(defaultDBConnMaxLifetime)
 }
 
 func openDatabase() (*gorm.DB, error) {
@@ -162,6 +178,7 @@ func openDatabase() (*gorm.DB, error) {
 		if err != nil {
 			return nil, err
 		}
+		configurePostgresPool(sqlDB)
 		return gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{})
 	}
 	host := strings.TrimSpace(os.Getenv("DB_HOST"))
@@ -189,6 +206,7 @@ func openDatabase() (*gorm.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	configurePostgresPool(sqlDB)
 	return gorm.Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{})
 }
 

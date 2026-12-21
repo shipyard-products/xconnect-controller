@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-workspace-services/xconnect-controller/internal/agentproto"
 	"github.com/ai-workspace-services/xconnect-controller/internal/auth"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -25,6 +26,8 @@ const (
 	defaultNodesStaleTTL      = 24 * time.Hour
 	defaultEventPollInterval  = 5 * time.Second
 	xconnectProxyIdentityDom  = "xconnect.proxy_identity_ref.v1"
+	maxAgentUsersCacheEntries = 64
+	maxNodesCacheEntries      = 512
 )
 
 var errCustomEmailsRequired = errors.New("invalid custom emails")
@@ -124,6 +127,7 @@ type Service struct {
 
 	cacheMu         sync.Mutex
 	agentUsersCache map[string]cachedAgentUsersEntry
+	agentUsersSF    singleflight.Group
 
 	nodesCacheMu sync.RWMutex
 	nodesCache   map[string]cachedUserNodesEntry
@@ -560,6 +564,152 @@ func cloneRoutingPolicy(src *agentproto.RoutingPolicy) *agentproto.RoutingPolicy
 	return &cp
 }
 
+func quotaProfileAndStateForUserWithBulk(
+	user *User,
+	memberByUser map[string]NetworkMembership,
+	teams []NetworkTeam,
+	billingByUser map[string]*AccountBillingProfile,
+	quotaByUser map[string]*AccountQuotaState,
+	now time.Time,
+) (*AccountBillingProfile, *AccountQuotaState, bool) {
+	if user == nil {
+		return nil, nil, true
+	}
+	if isCustomDedicatedUser(user, "") || hasMediaPassthroughEntitlement(user, "") {
+		return nil, nil, true
+	}
+	access := accessFromNetworkMembership(memberByUser[user.ID], teams, now)
+	if access.Mode == "dedicated" && access.Allowed {
+		return nil, nil, true
+	}
+	if !isMonthlyQuotaLimitMember(user) {
+		return nil, nil, true
+	}
+	profile := billingByUser[user.ID]
+	if profile == nil {
+		return nil, nil, true
+	}
+	if isCustomDedicatedUser(user, profile.PackageName) || hasMediaPassthroughEntitlement(user, profile.PackageName) {
+		return nil, nil, true
+	}
+	return profile, quotaByUser[user.ID], false
+}
+
+func quotaExhaustedForUserWithBulk(
+	user *User,
+	memberByUser map[string]NetworkMembership,
+	teams []NetworkTeam,
+	billingByUser map[string]*AccountBillingProfile,
+	quotaByUser map[string]*AccountQuotaState,
+	now time.Time,
+) bool {
+	profile, quota, exempt := quotaProfileAndStateForUserWithBulk(user, memberByUser, teams, billingByUser, quotaByUser, now)
+	if exempt || profile == nil || profile.IncludedQuotaBytes <= 0 {
+		return false
+	}
+	return quota == nil || quota.RemainingIncludedQuota <= 0
+}
+
+func quotaExhaustedForAgentScopeWithBulk(
+	user *User,
+	scope agentproto.UserScope,
+	groups []string,
+	memberByUser map[string]NetworkMembership,
+	teams []NetworkTeam,
+	billingByUser map[string]*AccountBillingProfile,
+	quotaByUser map[string]*AccountQuotaState,
+	now time.Time,
+) bool {
+	if scope.ResourceClass == agentResourceCustom || scope.ResourceClass == agentResourceTeam {
+		return false
+	}
+	if hasMediaPassthroughAgentGroup(groups) {
+		return false
+	}
+	if isOneTimeTrialMember(user) {
+		return quotaExhaustedForUserWithBulk(user, memberByUser, teams, billingByUser, quotaByUser, now)
+	}
+	if dualBucketProGateEnabled() && scope.ResourceClass == agentResourcePro {
+		profile, quota, exempt := quotaProfileAndStateForUserWithBulk(user, memberByUser, teams, billingByUser, quotaByUser, now)
+		if exempt || profile == nil || profile.HighSpeedQuotaBytes <= 0 {
+			return false
+		}
+		return quota == nil || quota.RemainingHighSpeedQuota <= 0
+	}
+	return quotaExhaustedForUserWithBulk(user, memberByUser, teams, billingByUser, quotaByUser, now)
+}
+
+func billingPackageNameFromMap(billingByUser map[string]*AccountBillingProfile, user *User) string {
+	if user == nil || billingByUser == nil {
+		return ""
+	}
+	profile := billingByUser[user.ID]
+	if profile == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(profile.PackageName))
+}
+
+func (s *Service) pruneAgentUsersCacheLocked(now time.Time, keepKey string) {
+	if len(s.agentUsersCache) < maxAgentUsersCacheEntries {
+		return
+	}
+	for k, v := range s.agentUsersCache {
+		if !now.Before(v.expiresAt) {
+			delete(s.agentUsersCache, k)
+		}
+	}
+	for len(s.agentUsersCache) >= maxAgentUsersCacheEntries {
+		if _, exists := s.agentUsersCache[keepKey]; exists {
+			return
+		}
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, v := range s.agentUsersCache {
+			if first || v.expiresAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.expiresAt
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(s.agentUsersCache, oldestKey)
+	}
+}
+
+func (s *Service) pruneNodesCacheLocked(now time.Time, keepKey string) {
+	if len(s.nodesCache) < maxNodesCacheEntries {
+		return
+	}
+	for k, v := range s.nodesCache {
+		if !now.Before(v.staleUntil) {
+			delete(s.nodesCache, k)
+		}
+	}
+	for len(s.nodesCache) >= maxNodesCacheEntries {
+		if _, exists := s.nodesCache[keepKey]; exists {
+			return
+		}
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, v := range s.nodesCache {
+			if first || v.staleUntil.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.staleUntil
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(s.nodesCache, oldestKey)
+	}
+}
+
 func (s *Service) authorizedAgentClientsForIdentityWithPolicy(ctx context.Context, identity Identity, rawAllowedEmails string) ([]agentproto.Client, *agentproto.RoutingPolicy, string, error) {
 	if s.agentUsersCacheTTL > 0 {
 		key := identity.ID + "\x00" + identity.NodeID + "\x00" + strings.Join(identity.Groups, ",") + "\x00" + rawAllowedEmails
@@ -574,26 +724,41 @@ func (s *Service) authorizedAgentClientsForIdentityWithPolicy(ctx context.Contex
 		}
 		s.cacheMu.Unlock()
 
-		clients, policy, revision, err := s.computeAgentClientsForIdentityWithPolicy(ctx, identity, rawAllowedEmails)
+		val, err, _ := s.agentUsersSF.Do(key, func() (any, error) {
+			now := s.now()
+			s.cacheMu.Lock()
+			if entry, ok := s.agentUsersCache[key]; ok && now.Before(entry.expiresAt) {
+				res := cachedAgentUsersEntry{
+					clients:  cloneAgentClients(entry.clients),
+					policy:   cloneRoutingPolicy(entry.policy),
+					revision: entry.revision,
+				}
+				s.cacheMu.Unlock()
+				return res, nil
+			}
+			s.cacheMu.Unlock()
+
+			clients, policy, revision, err := s.computeAgentClientsForIdentityWithPolicy(ctx, identity, rawAllowedEmails)
+			if err != nil {
+				return nil, err
+			}
+			entry := cachedAgentUsersEntry{
+				clients:   cloneAgentClients(clients),
+				policy:    cloneRoutingPolicy(policy),
+				revision:  revision,
+				expiresAt: s.now().Add(s.agentUsersCacheTTL),
+			}
+			s.cacheMu.Lock()
+			s.pruneAgentUsersCacheLocked(now, key)
+			s.agentUsersCache[key] = entry
+			s.cacheMu.Unlock()
+			return entry, nil
+		})
 		if err != nil {
 			return nil, nil, "", err
 		}
-		s.cacheMu.Lock()
-		if len(s.agentUsersCache) >= 256 {
-			for k, v := range s.agentUsersCache {
-				if !now.Before(v.expiresAt) {
-					delete(s.agentUsersCache, k)
-				}
-			}
-		}
-		s.agentUsersCache[key] = cachedAgentUsersEntry{
-			clients:   cloneAgentClients(clients),
-			policy:    cloneRoutingPolicy(policy),
-			revision:  revision,
-			expiresAt: s.now().Add(s.agentUsersCacheTTL),
-		}
-		s.cacheMu.Unlock()
-		return clients, policy, revision, nil
+		entry := val.(cachedAgentUsersEntry)
+		return cloneAgentClients(entry.clients), cloneRoutingPolicy(entry.policy), entry.revision, nil
 	}
 	return s.computeAgentClientsForIdentityWithPolicy(ctx, identity, rawAllowedEmails)
 }
@@ -684,6 +849,14 @@ func (s *Service) authorizedAgentClientsWithPolicy(ctx context.Context, groups [
 	for _, member := range members {
 		memberByUser[member.UserID] = member
 	}
+	billingByUser, err := s.store.ListAccountBillingProfiles(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	quotaByUser, err := s.store.ListAccountQuotaStates(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
 
 	now := s.now()
 	for i := range users {
@@ -695,10 +868,7 @@ func (s *Service) authorizedAgentClientsWithPolicy(ctx context.Context, groups [
 		if !networkScopeAllows(access, groups) {
 			continue
 		}
-		packageName, err := s.billingPackageName(ctx, u)
-		if err != nil {
-			return nil, nil, "", err
-		}
+		packageName := billingPackageNameFromMap(billingByUser, u)
 		publicEmailOverride := agentproto.PublicResourceClass(scope.ResourceClass) && access.Mode != "dedicated" && publicUnionEmailMatches(groups, u)
 		if !agentResourceScopeAllowsUser(scope, access, u, packageName) && !publicEmailOverride {
 			continue
@@ -706,9 +876,7 @@ func (s *Service) authorizedAgentClientsWithPolicy(ctx context.Context, groups [
 		if blocked[strings.TrimSpace(u.ID)] || blockedEmails[strings.ToLower(strings.TrimSpace(u.Email))] {
 			continue
 		}
-		if exhausted, err := s.quotaExhaustedForAgentScope(ctx, u, scope, groups); err != nil {
-			return nil, nil, "", err
-		} else if exhausted {
+		if quotaExhaustedForAgentScopeWithBulk(u, scope, groups, memberByUser, teams, billingByUser, quotaByUser, now) {
 			continue
 		}
 		if !accountAccessVerified(u) {
@@ -771,6 +939,14 @@ func (s *Service) authorizedCustomTempFreeClients(ctx context.Context, identity 
 	for _, member := range members {
 		memberByUser[member.UserID] = member
 	}
+	billingByUser, err := s.store.ListAccountBillingProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	quotaByUser, err := s.store.ListAccountQuotaStates(ctx)
+	if err != nil {
+		return nil, err
+	}
 	now := s.now()
 	out := make([]agentproto.Client, 0)
 	for i := range users {
@@ -789,16 +965,11 @@ func (s *Service) authorizedCustomTempFreeClients(ctx context.Context, identity 
 		if !networkScopeAllows(access, identity.Groups) || access.Mode == "dedicated" {
 			continue
 		}
-		packageName, err := s.billingPackageName(ctx, u)
-		if err != nil {
-			return nil, err
-		}
+		packageName := billingPackageNameFromMap(billingByUser, u)
 		if effectiveAgentResourceClass(access, u, packageName) != agentResourceFree {
 			continue
 		}
-		if exhausted, err := s.quotaExhaustedForUser(ctx, u); err != nil {
-			return nil, err
-		} else if exhausted {
+		if quotaExhaustedForUserWithBulk(u, memberByUser, teams, billingByUser, quotaByUser, now) {
 			continue
 		}
 		if !accountAccessVerified(u) {

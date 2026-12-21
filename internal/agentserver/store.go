@@ -137,7 +137,9 @@ type Store interface {
 	GetNetworkMembership(ctx context.Context, userID string) (NetworkMembership, error)
 
 	GetAccountBillingProfile(ctx context.Context, accountUUID string) (*AccountBillingProfile, error)
+	ListAccountBillingProfiles(ctx context.Context) (map[string]*AccountBillingProfile, error)
 	GetAccountQuotaState(ctx context.Context, accountUUID string) (*AccountQuotaState, error)
+	ListAccountQuotaStates(ctx context.Context) (map[string]*AccountQuotaState, error)
 
 	ListTeamAgents(ctx context.Context) ([]TeamAgentEnrollment, error)
 	RegisterTeamAgent(ctx context.Context, agentID, suggestedTeamID string) (TeamAgentEnrollment, error)
@@ -643,6 +645,40 @@ func (s *GORMStore) GetAccountBillingProfile(ctx context.Context, accountUUID st
 	}, nil
 }
 
+func (s *GORMStore) ListAccountBillingProfiles(ctx context.Context) (map[string]*AccountBillingProfile, error) {
+	p := s.inspectSchema()
+	if !p.hasBillingProfiles {
+		return map[string]*AccountBillingProfile{}, nil
+	}
+	var rows []struct {
+		AccountUUID         string  `gorm:"column:account_uuid"`
+		PackageName         string  `gorm:"column:package_name"`
+		IncludedQuotaBytes  int64   `gorm:"column:included_quota_bytes"`
+		HighSpeedQuotaBytes int64   `gorm:"column:high_speed_quota_bytes"`
+		BasePricePerByte    float64 `gorm:"column:base_price_per_byte"`
+	}
+	if err := s.db.WithContext(ctx).Table("account_billing_profiles").
+		Select("CAST(" + p.billingUserCol + " AS TEXT) AS account_uuid, package_name, included_quota_bytes, high_speed_quota_bytes, base_price_per_byte").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]*AccountBillingProfile, len(rows))
+	for _, row := range rows {
+		id := strings.TrimSpace(row.AccountUUID)
+		if id == "" {
+			continue
+		}
+		out[id] = &AccountBillingProfile{
+			AccountUUID:         id,
+			PackageName:         strings.TrimSpace(row.PackageName),
+			IncludedQuotaBytes:  row.IncludedQuotaBytes,
+			HighSpeedQuotaBytes: row.HighSpeedQuotaBytes,
+			BasePricePerByte:    row.BasePricePerByte,
+		}
+	}
+	return out, nil
+}
+
 func (s *GORMStore) GetAccountQuotaState(ctx context.Context, accountUUID string) (*AccountQuotaState, error) {
 	p := s.inspectSchema()
 	if !p.hasQuotaStates {
@@ -683,6 +719,50 @@ func (s *GORMStore) GetAccountQuotaState(ctx context.Context, accountUUID string
 		PeriodStart:             row.PeriodStart,
 		PeriodEnd:               row.PeriodEnd,
 	}, nil
+}
+
+func (s *GORMStore) ListAccountQuotaStates(ctx context.Context) (map[string]*AccountQuotaState, error) {
+	p := s.inspectSchema()
+	if !p.hasQuotaStates {
+		return map[string]*AccountQuotaState{}, nil
+	}
+	var rows []struct {
+		AccountUUID             string     `gorm:"column:account_uuid"`
+		RemainingIncludedQuota  int64      `gorm:"column:remaining_included_quota"`
+		RemainingHighSpeedQuota int64      `gorm:"column:remaining_high_speed_quota"`
+		CurrentBalance          float64    `gorm:"column:current_balance"`
+		Arrears                 bool       `gorm:"column:arrears"`
+		ThrottleState           string     `gorm:"column:throttle_state"`
+		SuspendState            string     `gorm:"column:suspend_state"`
+		ProxyAccessState        string     `gorm:"column:proxy_access_state"`
+		PeriodStart             *time.Time `gorm:"column:period_start"`
+		PeriodEnd               *time.Time `gorm:"column:period_end"`
+	}
+	if err := s.db.WithContext(ctx).Table("account_quota_states").
+		Select("CAST(" + p.quotaUserCol + " AS TEXT) AS account_uuid, remaining_included_quota, remaining_high_speed_quota, current_balance, arrears, throttle_state, suspend_state, proxy_access_state, period_start, period_end").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]*AccountQuotaState, len(rows))
+	for _, row := range rows {
+		id := strings.TrimSpace(row.AccountUUID)
+		if id == "" {
+			continue
+		}
+		out[id] = &AccountQuotaState{
+			AccountUUID:             id,
+			RemainingIncludedQuota:  row.RemainingIncludedQuota,
+			RemainingHighSpeedQuota: row.RemainingHighSpeedQuota,
+			CurrentBalance:          row.CurrentBalance,
+			Arrears:                 row.Arrears,
+			ThrottleState:           strings.TrimSpace(row.ThrottleState),
+			SuspendState:            strings.TrimSpace(row.SuspendState),
+			ProxyAccessState:        strings.TrimSpace(row.ProxyAccessState),
+			PeriodStart:             row.PeriodStart,
+			PeriodEnd:               row.PeriodEnd,
+		}
+	}
+	return out, nil
 }
 
 func (s *GORMStore) ListTeamAgents(ctx context.Context) ([]TeamAgentEnrollment, error) {
