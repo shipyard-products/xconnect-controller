@@ -1310,6 +1310,7 @@ func (s *Service) resolveUserNodes(c *gin.Context, profiles []vlessConnectionPro
 	}
 	if s.nodesCache != nil && (len(nodes) > 0 || access.Mode != "dedicated") {
 		s.nodesCacheMu.Lock()
+		s.pruneNodesCacheLocked(now, userID)
 		s.nodesCache[userID] = cachedUserNodesEntry{
 			resolved:   resolved,
 			freshUntil: now.Add(s.nodesCacheTTL),

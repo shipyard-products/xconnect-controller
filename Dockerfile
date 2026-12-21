@@ -7,7 +7,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG GO_BUILD_TAGS=""
+ARG GO_BUILD_TAGS="no_apm"
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/xconnect-controller ./cmd/xconnect-controller
 
 FROM alpine:3.21

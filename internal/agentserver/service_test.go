@@ -178,6 +178,20 @@ func (s *spyStore) GetAccountBillingProfile(_ context.Context, accountUUID strin
 	return &cp, nil
 }
 
+func (s *spyStore) ListAccountBillingProfiles(_ context.Context) (map[string]*agentserver.AccountBillingProfile, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]*agentserver.AccountBillingProfile, len(s.billing))
+	for k, p := range s.billing {
+		if p == nil {
+			continue
+		}
+		cp := *p
+		out[k] = &cp
+	}
+	return out, nil
+}
+
 func (s *spyStore) GetAccountQuotaState(_ context.Context, accountUUID string) (*agentserver.AccountQuotaState, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -187,6 +201,20 @@ func (s *spyStore) GetAccountQuotaState(_ context.Context, accountUUID string) (
 	}
 	cp := *q
 	return &cp, nil
+}
+
+func (s *spyStore) ListAccountQuotaStates(_ context.Context) (map[string]*agentserver.AccountQuotaState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]*agentserver.AccountQuotaState, len(s.quotas))
+	for k, q := range s.quotas {
+		if q == nil {
+			continue
+		}
+		cp := *q
+		out[k] = &cp
+	}
+	return out, nil
 }
 
 func (s *spyStore) ListTeamAgents(_ context.Context) ([]agentserver.TeamAgentEnrollment, error) {

@@ -68,6 +68,8 @@ type RegistryStore interface {
 	UpsertAgent(ctx context.Context, agent *AgentRecord) error
 }
 
+const defaultPersistFlushInterval = 1 * time.Second
+
 // Registry manages agent credentials and status reports in-memory with optional DB backing.
 type Registry struct {
 	mu            sync.RWMutex
@@ -77,6 +79,14 @@ type Registry struct {
 	sandboxAgents map[string]bool
 	store         RegistryStore
 	logger        *slog.Logger
+
+	persistMu       sync.Mutex
+	pendingPersist  map[string]*AgentRecord
+	persistInterval time.Duration
+	persistStop     chan struct{}
+	persistDone     chan struct{}
+	persistStarted  bool
+	persistClosed   bool
 }
 
 // LoadConfigFromEnv loads agent credentials from XCONNECT_AGENT_CREDENTIALS_JSON,
@@ -132,11 +142,15 @@ func LoadConfigFromEnv() (Config, error) {
 // and normalising their representation.
 func NewRegistry(cfg Config) (*Registry, error) {
 	r := &Registry{
-		credentials:   make(map[[32]byte]Identity),
-		byID:          make(map[string]Identity),
-		statuses:      make(map[string]StatusSnapshot),
-		sandboxAgents: make(map[string]bool),
-		logger:        slog.Default().With("component", "agent-registry"),
+		credentials:     make(map[[32]byte]Identity),
+		byID:            make(map[string]Identity),
+		statuses:        make(map[string]StatusSnapshot),
+		sandboxAgents:   make(map[string]bool),
+		logger:          slog.Default().With("component", "agent-registry"),
+		pendingPersist:  make(map[string]*AgentRecord),
+		persistInterval: defaultPersistFlushInterval,
+		persistStop:     make(chan struct{}),
+		persistDone:     make(chan struct{}),
 	}
 
 	nodes := make(map[string]bool)
@@ -273,38 +287,128 @@ func (r *Registry) EnrolledNode(nodeID string) (Identity, bool) {
 	return Identity{}, false
 }
 
+// SetPersistInterval overrides the coalescing flush interval for async DB persistence.
+func (r *Registry) SetPersistInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	r.persistMu.Lock()
+	r.persistInterval = d
+	r.persistMu.Unlock()
+}
+
+// Close stops the background persistence worker and flushes pending agent records.
+func (r *Registry) Close() {
+	r.persistMu.Lock()
+	if r.persistClosed {
+		r.persistMu.Unlock()
+		return
+	}
+	r.persistClosed = true
+	started := r.persistStarted
+	close(r.persistStop)
+	r.persistMu.Unlock()
+
+	if started {
+		<-r.persistDone
+		return
+	}
+	// Worker was never started; flush any pending entries synchronously.
+	r.flushPendingPersist()
+}
+
+func (r *Registry) enqueuePersist(rec *AgentRecord) {
+	r.persistMu.Lock()
+	if r.persistClosed {
+		r.persistMu.Unlock()
+		return
+	}
+	if existing, ok := r.pendingPersist[rec.ID]; ok {
+		// Preserve a heartbeat report if a registration-only record arrives concurrently.
+		if rec.LastHeartbeat == nil && existing.LastHeartbeat != nil {
+			r.persistMu.Unlock()
+			return
+		}
+	}
+	r.pendingPersist[rec.ID] = rec
+	if !r.persistStarted {
+		r.persistStarted = true
+		interval := r.persistInterval
+		if interval <= 0 {
+			interval = defaultPersistFlushInterval
+		}
+		go r.runPersistWorker(interval)
+	}
+	r.persistMu.Unlock()
+}
+
+func (r *Registry) runPersistWorker(interval time.Duration) {
+	defer close(r.persistDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			r.flushPendingPersist()
+		case <-r.persistStop:
+			r.flushPendingPersist()
+			return
+		}
+	}
+}
+
+func (r *Registry) flushPendingPersist() {
+	r.persistMu.Lock()
+	if len(r.pendingPersist) == 0 {
+		r.persistMu.Unlock()
+		return
+	}
+	batch := r.pendingPersist
+	r.pendingPersist = make(map[string]*AgentRecord)
+	r.persistMu.Unlock()
+
+	r.mu.RLock()
+	st := r.store
+	logger := r.logger
+	r.mu.RUnlock()
+	if st == nil {
+		return
+	}
+
+	for id, dbAgent := range batch {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := st.UpsertAgent(ctx, dbAgent)
+		cancel()
+		if err != nil && logger != nil {
+			logger.Error("failed to persist agent record", "agent", id, "err", err)
+		}
+	}
+}
+
 // ReportStatus records the status report for the provided agent identity.
 func (r *Registry) ReportStatus(agent Identity, report agentproto.StatusReport) {
+	now := time.Now().UTC()
 	r.mu.Lock()
 	r.byID[agent.ID] = agent
 	r.statuses[agent.ID] = StatusSnapshot{
 		Agent:     agent,
 		Report:    report,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: now,
 	}
 	st := r.store
-	logger := r.logger
 	r.mu.Unlock()
 
 	if st != nil {
-		go func(a Identity, rep agentproto.StatusReport) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			now := time.Now().UTC()
-			dbAgent := &AgentRecord{
-				ID:            a.ID,
-				Name:          a.Name,
-				Groups:        a.Groups,
-				Healthy:       rep.Healthy,
-				LastHeartbeat: &now,
-				ClientsCount:  rep.Xray.Clients,
-				SyncRevision:  rep.SyncRevision,
-			}
-			if err := st.UpsertAgent(ctx, dbAgent); err != nil && logger != nil {
-				logger.Error("failed to persist agent status heartbeat", "agent", a.ID, "err", err)
-			}
-		}(agent, report)
+		r.enqueuePersist(&AgentRecord{
+			ID:            agent.ID,
+			Name:          agent.Name,
+			Groups:        append([]string(nil), agent.Groups...),
+			Healthy:       report.Healthy,
+			LastHeartbeat: &now,
+			ClientsCount:  report.Xray.Clients,
+			SyncRevision:  report.SyncRevision,
+		})
 	}
 }
 
@@ -323,23 +427,14 @@ func (r *Registry) RegisterAgent(agentID string, groups []string) Identity {
 	}
 	r.byID[agentID] = identity
 	st := r.store
-	logger := r.logger
 	r.mu.Unlock()
 
 	if st != nil {
-		go func(id string, g []string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			dbAgent := &AgentRecord{
-				ID:     id,
-				Name:   id,
-				Groups: g,
-			}
-			if err := st.UpsertAgent(ctx, dbAgent); err != nil && logger != nil {
-				logger.Error("failed to persist dynamically registered agent", "agent", id, "err", err)
-			}
-		}(agentID, groups)
+		r.enqueuePersist(&AgentRecord{
+			ID:     agentID,
+			Name:   agentID,
+			Groups: append([]string(nil), groups...),
+		})
 	}
 
 	return identity
