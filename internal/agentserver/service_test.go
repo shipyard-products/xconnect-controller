@@ -948,3 +948,88 @@ func TestWhitelistFreeUserAccessesMediaPoolPlusNodes(t *testing.T) {
 		t.Fatalf("plus agent clients unexpected: %+v", syncPayload.Clients)
 	}
 }
+
+func TestPlusAccountSyncConsistentHKAndTwoJPNodes(t *testing.T) {
+	h := newTestHarness(t, 0)
+	plusID := "f99c9f3a-5d63-4b99-9c3a-9dfeb6d57da1"
+	freeID := "f99c9f3a-5d63-4b99-9c3a-9dfeb6d57da2"
+	h.store.users = []agentserver.User{
+		{
+			ID:            plusID,
+			Name:          "plus",
+			Email:         "plus@example.test",
+			Role:          "user",
+			Active:        true,
+			EmailVerified: true,
+			ProxyUUID:     "aaaaaaaa-1111-4111-8111-111111111111",
+			Groups:        []string{"user", agentserver.MonthlyPlusQuotaLimitGroup},
+			UpdatedAt:     h.now,
+		},
+		{
+			ID:            freeID,
+			Name:          "free",
+			Email:         "free@example.test",
+			Role:          "user",
+			Active:        true,
+			EmailVerified: true,
+			ProxyUUID:     "bbbbbbbb-2222-4222-8222-222222222222",
+			Groups:        []string{"user", agentserver.MonthlyFreeQuotaLimitGroup},
+			UpdatedAt:     h.now,
+		},
+	}
+	h.store.billing[plusID] = &agentserver.AccountBillingProfile{
+		AccountUUID: plusID, PackageName: "plus", IncludedQuotaBytes: 30 << 30,
+	}
+	h.store.billing[freeID] = &agentserver.AccountBillingProfile{
+		AccountUUID: freeID, PackageName: "free", IncludedQuotaBytes: 5 << 30,
+	}
+	h.store.quotas[plusID] = &agentserver.AccountQuotaState{
+		AccountUUID: plusID, RemainingIncludedQuota: 30 << 30, SuspendState: "active", ProxyAccessState: "active",
+	}
+	h.store.quotas[freeID] = &agentserver.AccountQuotaState{
+		AccountUUID: freeID, RemainingIncludedQuota: 5 << 30, SuspendState: "active", ProxyAccessState: "active",
+	}
+	hbNow := h.now
+	h.store.agents = []*agentserver.AgentRecord{
+		{ID: "hk-xconnect-01.svc.plus", Name: "hk-xconnect-01.svc.plus", Groups: nil, Healthy: true, LastHeartbeat: &hbNow, ClientsCount: 28, UpdatedAt: hbNow},
+		{ID: "jp-xconnect-01.svc.plus", Name: "jp-xconnect-01.svc.plus", Groups: []string{"resource:free"}, Healthy: true, LastHeartbeat: &hbNow, UpdatedAt: hbNow},
+		{ID: "jp-xconnect-plus-02.svc.plus", Name: "jp-xconnect-plus-02.svc.plus", Groups: []string{"resource:plus"}, Healthy: true, LastHeartbeat: &hbNow, UpdatedAt: hbNow},
+	}
+	h.store.healthSnaps = []agentserver.NodeHealthSnapshot{
+		{NodeID: "hk-xconnect-01.svc.plus", Region: "hk", PricingGroup: "plus", Healthy: true, SampledAt: hbNow},
+		{NodeID: "jp-xconnect-01.svc.plus", Region: "jp", PricingGroup: "free", Healthy: true, SampledAt: hbNow},
+		{NodeID: "jp-xconnect-plus-02.svc.plus", Region: "jp", PricingGroup: "plus", Healthy: true, SampledAt: hbNow},
+	}
+
+	plusJWT := signJWT(t, "accounts-jwt-test", h.jwtPriv, plusID, "plus@example.test", []string{"user"})
+	req := httptest.NewRequest(http.MethodGet, "/api/agent-server/v1/nodes", nil)
+	req.Header.Set("Authorization", "Bearer "+plusJWT)
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plus GET /nodes got %d: %s", rec.Code, rec.Body.String())
+	}
+	var plusNodes []agentserver.VlessNode
+	if err := json.Unmarshal(rec.Body.Bytes(), &plusNodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(plusNodes) != 3 || plusNodes[0].Address != "hk-xconnect-01.svc.plus" || plusNodes[1].Address != "jp-xconnect-01.svc.plus" || plusNodes[2].Address != "jp-xconnect-plus-02.svc.plus" {
+		t.Fatalf("plus nodes = %+v", plusNodes)
+	}
+
+	freeJWT := signJWT(t, "accounts-jwt-test", h.jwtPriv, freeID, "free@example.test", []string{"user"})
+	freeReq := httptest.NewRequest(http.MethodGet, "/api/agent-server/v1/nodes", nil)
+	freeReq.Header.Set("Authorization", "Bearer "+freeJWT)
+	freeRec := httptest.NewRecorder()
+	h.router.ServeHTTP(freeRec, freeReq)
+	if freeRec.Code != http.StatusOK {
+		t.Fatalf("free GET /nodes got %d: %s", freeRec.Code, freeRec.Body.String())
+	}
+	var freeNodes []agentserver.VlessNode
+	if err := json.Unmarshal(freeRec.Body.Bytes(), &freeNodes); err != nil {
+		t.Fatal(err)
+	}
+	if len(freeNodes) != 1 || freeNodes[0].Address != "jp-xconnect-01.svc.plus" {
+		t.Fatalf("free nodes unexpectedly included plus: %+v", freeNodes)
+	}
+}

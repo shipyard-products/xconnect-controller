@@ -206,6 +206,7 @@ func (s *Service) mergedStatusSnapshots(ctx context.Context) []StatusSnapshot {
 				} else if existing.UpdatedAt.IsZero() && a.LastHeartbeat != nil {
 					existing.UpdatedAt = a.LastHeartbeat.UTC()
 					existing.Report.Healthy = a.Healthy
+					existing.Report.Xray.Running = a.Healthy
 					existing.Report.Users = a.ClientsCount
 					existing.Report.SyncRevision = a.SyncRevision
 					existing.Report.Xray.Clients = a.ClientsCount
@@ -247,6 +248,12 @@ func (s *Service) mergedStatusSnapshots(ctx context.Context) []StatusSnapshot {
 						UpdatedAt: h.SampledAt.UTC(),
 					}
 				} else {
+					if len(snap.Agent.Groups) == 0 {
+						pg := strings.ToLower(strings.TrimSpace(h.PricingGroup))
+						if agentproto.PublicResourceClass(pg) {
+							snap.Agent.Groups = []string{agentResourceGroupPrefix + pg}
+						}
+					}
 					if snap.Report.Xray.Region == "" {
 						snap.Report.Xray.Region = h.Region
 					}

@@ -1197,3 +1197,182 @@ test("Worker P1: isolate cache bounds size to 256 entries via LRU eviction", asy
   assert.equal(hitResp.headers.get("X-Edge-Cache"), "ISOLATE-HIT");
   assert.equal(queryCount, 260);
 });
+
+test("Worker Form B: Plus user receives HK + two JP nodes promptly after HK reports while Free stays filtered", async () => {
+  let now = new Date("2026-12-05T15:00:00Z");
+  const plusId = "d88c9f3a-5d63-4b99-9c3a-9dfeb6d57da1";
+  const freeId = "d88c9f3a-5d63-4b99-9c3a-9dfeb6d57da2";
+  const kvMap = new Map<string, string>();
+  const mockKv = {
+    get: async (key: string, type?: string) => {
+      const val = kvMap.get(key) ?? null;
+      if (val === null) return null;
+      return type === "json" ? JSON.parse(val) : val;
+    },
+    put: async (key: string, value: string) => {
+      kvMap.set(key, value);
+    },
+  };
+  const state: MockDBState = {
+    users: [
+      {
+        id: plusId,
+        name: "plus-user",
+        email: "plus@example.test",
+        role: "user",
+        groups: ["segment:quota:plus-20gb", "User"],
+        email_verified: true,
+        active: true,
+        proxy_uuid: "aaaaaaaa-1111-4111-8111-111111111111",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-12-05T15:00:00Z",
+      },
+      {
+        id: freeId,
+        name: "free-user",
+        email: "free@example.test",
+        role: "user",
+        groups: ["segment:quota:free-3gb", "User"],
+        email_verified: true,
+        active: true,
+        proxy_uuid: "bbbbbbbb-2222-4222-8222-222222222222",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-12-05T15:00:00Z",
+      },
+    ],
+    agents: [
+      {
+        id: "jp-xconnect-01.svc.plus",
+        name: "jp-xconnect-01.svc.plus",
+        groups: ["internal", "resource:free"],
+        healthy: true,
+        last_heartbeat: "2026-12-05T15:00:00Z",
+        clients_count: 10,
+        sync_revision: "rev-jp1",
+        updated_at: "2026-12-05T15:00:00Z",
+      },
+      {
+        id: "jp-xconnect-02.svc.plus",
+        name: "jp-xconnect-02.svc.plus",
+        groups: ["internal", "resource:plus"],
+        healthy: true,
+        last_heartbeat: "2026-12-05T15:00:00Z",
+        clients_count: 10,
+        sync_revision: "rev-jp2",
+        updated_at: "2026-12-05T15:00:00Z",
+      },
+    ],
+    healthSnapshots: [
+      { node_id: "jp-xconnect-01.svc.plus", region: "jp", pricing_group: "free", healthy: true, sampled_at: "2026-12-05T15:00:00Z" },
+      { node_id: "jp-xconnect-02.svc.plus", region: "jp", pricing_group: "plus", healthy: true, sampled_at: "2026-12-05T15:00:00Z" },
+    ],
+    billingProfiles: [
+      { account_uuid: plusId, package_name: "plus", included_quota_bytes: 30 * 1024 ** 3 },
+      { account_uuid: freeId, package_name: "free", included_quota_bytes: 5 * 1024 ** 3 },
+    ],
+    quotaStates: [
+      {
+        account_uuid: plusId,
+        remaining_included_quota: 30 * 1024 ** 3,
+        remaining_high_speed_quota: 0,
+        arrears: false,
+        throttle_state: "normal",
+        suspend_state: "active",
+        proxy_access_state: "active",
+      },
+      {
+        account_uuid: freeId,
+        remaining_included_quota: 5 * 1024 ** 3,
+        remaining_high_speed_quota: 0,
+        arrears: false,
+        throttle_state: "normal",
+        suspend_state: "active",
+        proxy_access_state: "active",
+      },
+    ],
+    blacklist: [],
+    teams: [],
+    memberships: [],
+    enrollments: [],
+    sessions: [
+      { token: "plus-session", user_uuid: plusId, expires_at: "2026-12-06T00:00:00Z" },
+      { token: "free-session", user_uuid: freeId, expires_at: "2026-12-06T00:00:00Z" },
+    ],
+    queries: [],
+  };
+  const mockPg = createMockPg(state);
+  const app = createApp({
+    withClient: async (_env, fn) => fn(mockPg as never),
+    now: () => now,
+  });
+  const env = {
+    HYPERDRIVE: { connectionString: "postgres://mock" },
+    XCONNECT_CACHE_KV: mockKv,
+  } as unknown as WorkerEnv;
+
+  // Initial sync before HK joins returns the 2 JP nodes.
+  const r1 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer plus-session" } }, env);
+  assert.equal(r1.status, 200);
+  const before = (await r1.json()) as { address: string }[];
+  assert.deepEqual(before.map((n) => n.address), ["jp-xconnect-01.svc.plus", "jp-xconnect-02.svc.plus"]);
+
+  // HK agent joins with empty agents.groups (relying on node_health_snapshots.pricing_group = "plus").
+  state.agents.push({
+    id: "hk-xconnect-01.svc.plus",
+    name: "hk-xconnect-01.svc.plus",
+    groups: [],
+    healthy: true,
+    last_heartbeat: "2026-12-05T15:00:10Z",
+    clients_count: 28,
+    sync_revision: "rev-hk1",
+    updated_at: "2026-12-05T15:00:10Z",
+  });
+  state.healthSnapshots.push({
+    node_id: "hk-xconnect-01.svc.plus",
+    region: "hk",
+    pricing_group: "plus",
+    healthy: true,
+    sampled_at: "2026-12-05T15:00:10Z",
+  });
+
+  // After default 15s fresh TTL (well under 1h), Plus user receives HK + 2 JP on /nodes, /subscription, and /sync/config.
+  now = new Date("2026-12-05T15:00:20Z");
+  const r2 = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer plus-session" } }, env);
+  assert.equal(r2.status, 200);
+  const after = (await r2.json()) as { address: string }[];
+  assert.deepEqual(after.map((n) => n.address), [
+    "hk-xconnect-01.svc.plus",
+    "jp-xconnect-01.svc.plus",
+    "jp-xconnect-02.svc.plus",
+  ]);
+
+  const subResp = await app.request(
+    "/api/auth/sync/subscription?format=vless",
+    { headers: { Authorization: "Bearer plus-session" } },
+    env,
+  );
+  assert.equal(subResp.status, 200);
+  const subText = await subResp.text();
+  assert.ok(subText.includes("hk-xconnect-01.svc.plus"));
+  assert.ok(subText.includes("jp-xconnect-01.svc.plus"));
+  assert.ok(subText.includes("jp-xconnect-02.svc.plus"));
+
+  const cfgResp = await app.request(
+    "/api/auth/sync/config?since_version=0",
+    { headers: { Authorization: "Bearer plus-session" } },
+    env,
+  );
+  assert.equal(cfgResp.status, 200);
+  const cfgJson = (await cfgResp.json()) as { nodes: { address: string }[] };
+  assert.deepEqual(cfgJson.nodes.map((n) => n.address), [
+    "hk-xconnect-01.svc.plus",
+    "jp-xconnect-01.svc.plus",
+    "jp-xconnect-02.svc.plus",
+  ]);
+
+  // Restricted Free user only sees free JP node and remains excluded from HK & Plus JP.
+  const freeResp = await app.request("/api/agent-server/v1/nodes", { headers: { Authorization: "Bearer free-session" } }, env);
+  assert.equal(freeResp.status, 200);
+  const freeNodes = (await freeResp.json()) as { address: string }[];
+  assert.deepEqual(freeNodes.map((n) => n.address), ["jp-xconnect-01.svc.plus"]);
+});
