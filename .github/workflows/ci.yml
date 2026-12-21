@@ -6,13 +6,50 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verify_vault_only:
+        description: Verify Vault OIDC and Cloudflare credentials only (skip build & deploy)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
 
 jobs:
+  verify-vault:
+    name: Verify Vault OIDC
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_vault_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Authenticate to Vault and fetch Cloudflare credentials
+        id: vault
+        uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4
+        with:
+          url: ${{ vars.VAULT_ADDR || 'https://vault.svc.plus' }}
+          method: jwt
+          role: ${{ vars.VAULT_CF_DEPLOY_ROLE || 'github-actions-xconnect-controller-prod' }}
+          jwtGithubAudience: vault
+          secrets: |
+            kv/data/prod/serverless/cloudflare CLOUDFLARE_ACCOUNT_ID | CLOUDFLARE_ACCOUNT_ID ;
+            kv/data/prod/serverless/cloudflare CLOUDFLARE_API_TOKEN | CLOUDFLARE_API_TOKEN
+      - name: Confirm Cloudflare credentials are present (values hidden)
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ env.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          for k in CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN; do
+            if [ -z "${!k:-}" ]; then echo "MISSING: $k"; exit 1; fi
+            echo "OK: $k (present)"
+          done
+
   test:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.verify_vault_only) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +60,7 @@ jobs:
       - run: go test -race ./...
 
   worker-ts:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.verify_vault_only) }}
     runs-on: ubuntu-latest
     defaults:
       run:
