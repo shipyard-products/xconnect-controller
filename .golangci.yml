@@ -1,0 +1,80 @@
+# Analyze-only golangci-lint configuration (Go 1.25.1 / golangci-lint v2 schema).
+# Module: github.com/ai-workspace-services/xconnect-controller
+#
+# Run (read-only JSON report, never pass `--fix`):
+#   golangci-lint run --config .golangci.yml --output.json.path golangci.json ./...
+
+version: "2"
+
+run:
+  timeout: 5m
+  tests: false
+  modules-download-mode: readonly
+
+linters:
+  default: none
+  enable:
+    # Dead code / unused symbols & parameters
+    - unused
+    - unparam
+    - ineffassign
+    # Complexity / refactor-hotspot signals
+    - gocognit
+    - nestif
+    # Architectural import boundaries
+    - depguard
+
+  settings:
+    gocognit:
+      min-complexity: 20
+
+    nestif:
+      min-complexity: 5
+
+    depguard:
+      rules:
+        internal-must-not-import-cmd:
+          list-mode: lax
+          files:
+            - "internal/**/*.go"
+          deny:
+            - pkg: "*/cmd/*"
+              desc: "Packages under internal/ must not import entrypoint packages under cmd/."
+            - pkg: "github.com/ai-workspace-services/xconnect-controller/cmd"
+              desc: "Packages under internal/ must not import github.com/ai-workspace-services/xconnect-controller/cmd/*."
+
+        # Rule stub for staged migration of direct DB driver access out of HTTP handlers.
+        api-no-direct-db-driver-stub:
+          list-mode: lax
+          files:
+            - "!**/*_test.go"
+            # Uncomment to enforce on HTTP handlers after repository extraction:
+            # - "internal/httpapi/**/*.go"
+            # - "internal/overlay/http.go"
+            # - "internal/agentserver/http.go"
+            - "internal/__enable_after_repo_extraction__/*.go"
+          deny:
+            - pkg: "github.com/jackc/pgx/v5"
+              desc: "HTTP handlers should delegate queries to repository/store layers."
+            - pkg: "database/sql"
+              desc: "HTTP handlers should avoid direct database/sql calls; route via repository/store layers."
+
+  exclusions:
+    generated: lax
+    paths:
+      - "vendor"
+      - "third_party"
+      - ".*\\.pb\\.go$"
+      - ".*\\.generated\\.go$"
+      - ".*_gen\\.go$"
+      - "workers"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  new: false
+
+output:
+  formats:
+    json:
+      path: stdout
