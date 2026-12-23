@@ -1,0 +1,48 @@
+# Weekly analyze-only static audit caller for shipyard-products/xconnect-controller.
+# Tracks @main of shipyard-kit/.github reusable workflow (analyze-only: never modifies code).
+
+name: Weekly Static Audit (Go Service)
+
+on:
+  schedule:
+    # Mondays 03:00 UTC (staggered after accounts 02:30 and content-service 02:45)
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      report_week:
+        description: "Optional ISO week override (YYYY-Www)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: weekly-static-audit-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    uses: shipyard-kit/.github/.github/workflows/reusable-static-audit.yml@main
+    with:
+      stack: go
+      repo_label: ${{ github.repository }}
+      opengrep_rules_ref: main
+      enable_knip: false
+      enable_deadcode: true
+      enable_golangci: true
+      enable_jscpd: true
+      enable_depcruise: false
+      enable_opengrep: true
+      go_version: "1.25.1"
+      enable_sqlfluff: false
+      enable_squawk: false
+      enable_kubelinter: false
+      enable_flux_local: false
+      enable_db_readonly: false
+      fetch_days: 95
+      upsert_issue: true
+      issue_label: tech-debt-audit
+      report_week: ${{ inputs.report_week || '' }}

@@ -1,0 +1,46 @@
+# Analyze-only jscpd copy-paste / duplication detection config.
+# Covers both the Go controller and the Cloudflare Worker under workers/xconnect-controller-edge/.
+# Feeds the 90-day Churn hotspot score:
+#   score = log2(1 + commits_90d) * (1 + cognitive_complexity / 20 + duplicated_lines / 50)
+
+minLines: 10
+minTokens: 50
+
+# Fail threshold disabled (analyze-only report mode — never blocks builds by itself).
+threshold: null
+
+# Emit machine-readable JSON for `static-analysis/scripts/render_weekly_report.py`.
+reporters:
+  - json
+  - console
+
+output: "./.audit-reports/jscpd"
+
+# Case-insensitive & comment-tolerant tokenization for structural duplication.
+mode: mild
+gitignore: true
+absolute: false
+blame: false
+
+# Paths excluded from duplication scoring.
+ignore:
+  - "**/*.test.*"
+  - "**/*.spec.*"
+  - "**/*_test.go"
+  - "**/*.generated.*"
+  - "**/*.gen.*"
+  - "**/*.pb.go"
+  - "**/vendor/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "**/coverage/**"
+  - "**/.audit-reports/**"
+  - "**/.wrangler/**"
+
+format:
+  - go
+  - typescript
+  - tsx
+  - javascript
+  - jsx
