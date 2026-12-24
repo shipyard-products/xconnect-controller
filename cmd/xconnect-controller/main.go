@@ -71,15 +71,33 @@ func main() {
 		logger.Error("failed to initialize overlay service", "err", err)
 		os.Exit(1)
 	}
-	overlayService.StartSessionCleanup(ctx, overlay.DefaultSessionCleanupInterval, overlay.DefaultEnrollmentRetention, func(deleted int64, cleanupErr error) {
-		if cleanupErr != nil {
-			logger.Warn("overlay enrollment session cleanup failed", "err", cleanupErr)
-			return
-		}
-		if deleted > 0 {
-			logger.Info("pruned expired overlay enrollment sessions", "deleted", deleted)
-		}
-	})
+	cleanupCfg, cleanupCfgErr := overlay.SessionCleanupConfigFromEnv()
+	if cleanupCfgErr != nil {
+		logger.Warn("invalid overlay enrollment session cleanup configuration; using defaults", "err", cleanupCfgErr)
+		cleanupCfg = overlay.DefaultSessionCleanupConfig()
+	}
+	var cleanupDone <-chan struct{}
+	if !cleanupCfg.Enabled {
+		logger.Info("overlay enrollment session cleanup disabled")
+	} else {
+		logger.Info("starting overlay enrollment session cleanup",
+			"interval", cleanupCfg.Interval.String(),
+			"retention", cleanupCfg.Retention.String(),
+			"batch_size", cleanupCfg.BatchSize,
+		)
+		cleanupDone = overlayService.StartSessionCleanupWithConfig(ctx, cleanupCfg, func(deleted int64, cleanupErr error) {
+			if cleanupErr != nil {
+				if errors.Is(cleanupErr, context.Canceled) && ctx.Err() != nil {
+					return
+				}
+				logger.Warn("overlay enrollment session cleanup failed", "deleted", deleted, "err", cleanupErr)
+				return
+			}
+			if deleted > 0 {
+				logger.Info("pruned expired overlay enrollment sessions", "deleted", deleted)
+			}
+		})
+	}
 
 	var userReader auth.UserReader
 	if db.Migrator().HasTable("users") {
@@ -151,6 +169,13 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("graceful shutdown timed out", "err", err)
+	}
+	if cleanupDone != nil {
+		select {
+		case <-cleanupDone:
+		case <-shutdownCtx.Done():
+			logger.Warn("overlay enrollment session cleanup shutdown timed out")
+		}
 	}
 	agentRegistry.Close()
 }
