@@ -94,7 +94,7 @@ jobs:
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
           build-args: |
-            GO_BUILD_TAGS=${{ vars.GO_BUILD_TAGS || 'no_apm' }}
+            GO_BUILD_TAGS=${{ vars.GO_BUILD_TAGS || '' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
