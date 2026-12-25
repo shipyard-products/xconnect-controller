@@ -7,8 +7,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-ARG GO_BUILD_TAGS="no_apm"
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/xconnect-controller ./cmd/xconnect-controller
+ARG GO_BUILD_TAGS=""
+RUN if [ -n "${GO_BUILD_TAGS}" ]; then \
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags "${GO_BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/xconnect-controller ./cmd/xconnect-controller; \
+    else \
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/xconnect-controller ./cmd/xconnect-controller; \
+    fi
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata && \
