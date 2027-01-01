@@ -203,18 +203,13 @@ function canonicalPolicyReference(p: PolicyReference): PolicyReference {
 
 function canonicalPolicyRule(r: PolicyRule): PolicyRule {
   return {
+    ...(r.whole_device ? { whole_device: true } : {}),
     id: r.id,
-    ...(r.description ? { description: r.description } : {}),
     action: r.action,
-    ...(r.source_devices && r.source_devices.length > 0
-      ? { source_devices: [...r.source_devices] }
-      : {}),
-    ...(r.destination_devices && r.destination_devices.length > 0
-      ? { destination_devices: [...r.destination_devices] }
-      : {}),
-    ...(r.protocols && r.protocols.length > 0 ? { protocols: [...r.protocols] } : {}),
-    ...(r.ports && r.ports.length > 0 ? { ports: [...r.ports] } : {}),
-    ...(r.priority ? { priority: r.priority } : {}),
+    source_devices: [...(r.source_devices ?? [])],
+    destination_devices: [...(r.destination_devices ?? [])],
+    protocols: [...(r.protocols ?? [])],
+    ports: [...(r.ports ?? [])],
   };
 }
 
@@ -225,9 +220,7 @@ export function canonicalPolicyArtifact(p: PolicyArtifact): PolicyArtifact {
     network_id: p.network_id,
     revision: p.revision,
     default_action: p.default_action,
-    ...(p.protected_flows && p.protected_flows.length > 0
-      ? { protected_flows: [...p.protected_flows] }
-      : {}),
+    protected_flows: [...(p.protected_flows ?? [])],
     rules: (p.rules ?? []).map(canonicalPolicyRule),
   };
 }

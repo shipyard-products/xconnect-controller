@@ -183,3 +183,102 @@ test("Hono worker /healthz and /api/overlay/v1/signing-keys ETag/304 behavior", 
   assert.equal(etagMatches(`W/"abc", "def"`, `"abc"`), true);
   assert.equal(etagMatches(`"xyz"`, `"abc"`), false);
 });
+
+test("Gateway v2 PolicyRule canonical JSON preserves empty arrays, whole_device ordering, and matches signed response bytes", async () => {
+  const imported = await importEd25519PrivateKey(golden.seed_base64);
+  const pubKey = await importEd25519PublicKey(golden.public_key_base64);
+
+  const policy: PolicyArtifact = {
+    schema_version: 1,
+    compiler_version: "xconnect-acl-v1alpha1.1",
+    network_id: "net_hk_xconnect",
+    revision: 11,
+    default_action: "deny",
+    protected_flows: ["control:gateway-heartbeat"],
+    rules: [
+      {
+        id: "hk-to-mac-tcp",
+        action: "allow",
+        source_devices: ["gw-hk-xconnect-gateway-01"],
+        destination_devices: ["xconnect-darwin-hk-c9dd22a7dd3ea7c7"],
+        protocols: ["tcp"],
+        ports: [22, 443],
+      },
+      {
+        id: "hk-to-mac-icmp",
+        action: "allow",
+        source_devices: ["gw-hk-xconnect-gateway-01"],
+        destination_devices: ["xconnect-darwin-hk-c9dd22a7dd3ea7c7"],
+        protocols: ["icmp"],
+        ports: [],
+      },
+      {
+        whole_device: true,
+        id: "gw-allow-whole-device",
+        action: "allow",
+        source_devices: ["gw-hk-xconnect-gateway-01"],
+        destination_devices: ["peer-02"],
+        protocols: [],
+        ports: [],
+      },
+    ],
+  };
+
+  const policyJSON = canonicalPolicyJSON(policy);
+  assert.ok(policyJSON.includes('"ports":[]'), "ICMP rule must retain empty ports array");
+  assert.ok(
+    policyJSON.includes(
+      '{"whole_device":true,"id":"gw-allow-whole-device","action":"allow","source_devices":["gw-hk-xconnect-gateway-01"],"destination_devices":["peer-02"],"protocols":[],"ports":[]}',
+    ),
+    "whole_device rule must serialize fields in Go struct order with empty arrays preserved",
+  );
+  assert.equal(
+    policyJSON.includes('"description"'),
+    false,
+    "canonical policy rule must omit non-Go fields",
+  );
+  assert.equal(
+    policyJSON.includes('"priority"'),
+    false,
+    "canonical policy rule must omit non-Go fields",
+  );
+
+  const unsigned: Omit<GatewaySignedConfig, "signature"> = {
+    schema_version: 2,
+    role: "gateway",
+    config_id: "cfg_test_policy_v2",
+    network_id: "net_hk_xconnect",
+    gateway_id: "gw-hk-xconnect-gateway-01",
+    generation: 11,
+    issued_at: "2026-12-31T12:00:00Z",
+    expires_at: "2026-12-31T12:10:00Z",
+    connection_mode: "wg_vless_l3",
+    interface_name: "xconzero0",
+    address: "10.87.0.1/32",
+    listen_port: 51820,
+    mtu: 1420,
+    peers: [],
+    transport: {
+      kind: "vless-xhttp",
+      server_name: "hk-xconnect-gateway-01.svc.plus",
+      port: 443,
+      auth_id: "00000000-0000-0000-0000-000000000001",
+      path: "/xconnect",
+      mode: "auto",
+      host: "hk-xconnect-gateway-01.svc.plus",
+      frontend: "caddy-unix-h2c",
+      listen_socket: "/run/xconnect-gateway/xray.sock",
+    },
+    policy,
+  };
+
+  const signingPayload = gatewaySigningBytes(unsigned);
+  assert.ok(signingPayload.includes('"ports":[]'));
+  const sig = await signEd25519(imported.signingKey, signingPayload);
+  const directJSON = JSON.stringify(unsigned);
+  assert.equal(
+    await verifyEd25519(pubKey, directJSON, sig),
+    true,
+    "signature must verify against directly JSON.stringify(unsigned) bytes",
+  );
+});
