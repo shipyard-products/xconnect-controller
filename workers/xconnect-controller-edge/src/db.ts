@@ -1049,21 +1049,23 @@ export async function listUserGateways(
     transport_server_name: string;
     transport_port: number;
     connection_mode: string;
+    active_gateway: boolean;
     gw_last_seen_at: Date | string | null;
     tel_healthy: boolean | null;
-    tel_updated_at: Date | string | null;
+    tel_sampled_at: Date | string | null;
   }>(
     `SELECT n.id, n.display_name, n.cidr, n.gateway_id, n.gateway_endpoint_host,
             n.gateway_endpoint_port, n.transport_server_name, n.transport_port,
             n.connection_mode,
+            (d.id IS NOT NULL) AS active_gateway,
             d.last_seen_at AS gw_last_seen_at,
             t.healthy AS tel_healthy,
-            t.updated_at AS tel_updated_at
+            t.sampled_at AS tel_sampled_at
      FROM overlay_networks n
      LEFT JOIN overlay_devices d
-       ON d.network_id = n.id AND d.role = 'gateway' AND d.status = 'active'
+       ON d.network_id = n.id AND d.id = n.gateway_id AND d.role = 'gateway' AND d.status = 'active'
      LEFT JOIN overlay_device_telemetry t
-       ON t.network_id = n.id AND t.role = 'gateway'
+       ON t.network_id = n.id AND t.device_id = n.gateway_id AND t.role = 'gateway'
      WHERE n.owner_user_id = $1
         OR n.id IN (SELECT network_id FROM overlay_devices WHERE user_id = $1 AND status = 'active')
         OR n.id IN (SELECT network_id FROM overlay_network_members WHERE user_id = $1)
@@ -1083,9 +1085,13 @@ export async function listUserGateways(
       }
     }
     if (typeof row.tel_healthy === "boolean") {
-      healthy = row.tel_healthy;
-      if (!lastSeenAt && row.tel_updated_at) {
-        lastSeenAt = formatRFC3339Seconds(row.tel_updated_at);
+      const sampledAt = row.tel_sampled_at ? new Date(row.tel_sampled_at) : null;
+      const sampledTime = sampledAt?.getTime() ?? Number.NaN;
+      healthy = row.active_gateway && row.tel_healthy &&
+        sampledTime >= recentCutoff && sampledTime <= now.getTime();
+      if (sampledAt && (!lastSeenAt ||
+        (sampledTime <= now.getTime() && sampledTime > new Date(lastSeenAt).getTime()))) {
+        lastSeenAt = formatRFC3339Seconds(sampledAt);
       }
     }
     const summary: UserGatewaySummary = {

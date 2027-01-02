@@ -193,6 +193,27 @@ func TestUserGatewaysDirectEnrollAndNetworkModeUpdate(t *testing.T) {
 		t.Fatalf("unexpected gateway summary: %#v", gateways[0])
 	}
 
+	gateway := DeviceRecord{
+		ID: "gw-uat-tw-xconnect", NetworkID: "net_uat", UserID: "user-1", UserUUID: "user-1",
+		Role: RoleGateway, Status: "active", WireGuardPublicKey: gwKey, WireGuardAddress: "10.77.0.1/32",
+	}
+	if err := db.Create(&gateway).Error; err != nil {
+		t.Fatal(err)
+	}
+	stale := now.Add(-time.Hour)
+	observations := []DeviceTelemetryRecord{
+		{NetworkID: gateway.NetworkID, DeviceID: gateway.ID, Role: RoleGateway, Healthy: true, SampledAt: stale, UpdatedAt: now},
+		{NetworkID: gateway.NetworkID, DeviceID: "other-gateway", Role: RoleGateway, Healthy: true, SampledAt: now, UpdatedAt: now},
+	}
+	if err := db.Create(&observations).Error; err != nil {
+		t.Fatal(err)
+	}
+	gateways, err = service.UserGateways(t.Context(), "user-1")
+	if err != nil || len(gateways) != 1 || gateways[0].RuntimeHealthy ||
+		gateways[0].LastSeenAt == nil || !gateways[0].LastSeenAt.Equal(stale) {
+		t.Fatalf("stale gateway telemetry: gateways=%#v err=%v", gateways, err)
+	}
+
 	// Enrolling on another user's network must fail with ErrForbidden.
 	oneKey1 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{11}, 32))
 	if _, err := service.UserEnrollDevice(t.Context(), "other-user", UserEnrollRequest{
