@@ -1,6 +1,7 @@
 import { Client } from "pg";
 import {
   buildSigningKeysList,
+  canonicalPolicyArtifact,
   canonicalPolicyJSON,
   clientPolicyArtifact,
   clientSigningBytes,
@@ -725,7 +726,7 @@ export async function getGatewaySignedConfig(
   };
 
   if (v2) {
-    unsigned.policy = parsePolicyArtifact(network);
+    unsigned.policy = canonicalPolicyArtifact(parsePolicyArtifact(network));
   }
 
   const bytes = gatewaySigningBytes(unsigned);

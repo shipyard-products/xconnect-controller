@@ -127,6 +127,7 @@ export interface RelaySpec {
 }
 
 export interface PolicyRule {
+  whole_device?: boolean;
   id: string;
   description?: string;
   action: "allow" | "deny";
