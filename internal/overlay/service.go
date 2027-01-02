@@ -1047,9 +1047,9 @@ func (s *Service) UserGateways(ctx context.Context, userID string) ([]UserGatewa
 		Find(&gwDevices).Error; err != nil {
 		return nil, err
 	}
-	gwDeviceByNetwork := make(map[string]DeviceRecord, len(gwDevices))
+	gatewayDevices := make(map[string]DeviceRecord, len(gwDevices))
 	for _, dev := range gwDevices {
-		gwDeviceByNetwork[dev.NetworkID] = dev
+		gatewayDevices[dev.NetworkID+"\x00"+dev.ID] = dev
 	}
 
 	var gwTelemetries []DeviceTelemetryRecord
@@ -1060,9 +1060,9 @@ func (s *Service) UserGateways(ctx context.Context, userID string) ([]UserGatewa
 			return nil, err
 		}
 	}
-	gwTelemetryByNetwork := make(map[string]DeviceTelemetryRecord, len(gwTelemetries))
+	gatewayTelemetry := make(map[string]DeviceTelemetryRecord, len(gwTelemetries))
 	for _, item := range gwTelemetries {
-		gwTelemetryByNetwork[item.NetworkID] = item
+		gatewayTelemetry[item.NetworkID+"\x00"+item.DeviceID] = item
 	}
 
 	now := s.now()
@@ -1074,16 +1074,18 @@ func (s *Service) UserGateways(ctx context.Context, userID string) ([]UserGatewa
 		}
 		var lastSeenAt *time.Time
 		runtimeHealthy := false
-		if gwDev, ok := gwDeviceByNetwork[network.ID]; ok && gwDev.LastSeenAt != nil {
+		gatewayKey := network.ID + "\x00" + network.GatewayID
+		gwDev, active := gatewayDevices[gatewayKey]
+		if active && gwDev.LastSeenAt != nil {
 			lastSeenAt = gwDev.LastSeenAt
 			if !gwDev.LastSeenAt.After(now) && !gwDev.LastSeenAt.Before(now.Add(-adminDeviceACKRecentWindow)) {
 				runtimeHealthy = true
 			}
 		}
-		if gwTel, ok := gwTelemetryByNetwork[network.ID]; ok {
-			runtimeHealthy = gwTel.Healthy
-			if lastSeenAt == nil {
-				ts := gwTel.UpdatedAt
+		if gwTel, ok := gatewayTelemetry[gatewayKey]; ok {
+			runtimeHealthy = active && gwTel.Healthy && !gwTel.SampledAt.After(now) && !gwTel.SampledAt.Before(now.Add(-adminDeviceACKRecentWindow))
+			if lastSeenAt == nil || (!gwTel.SampledAt.After(now) && gwTel.SampledAt.After(*lastSeenAt)) {
+				ts := gwTel.SampledAt
 				lastSeenAt = &ts
 			}
 		}
